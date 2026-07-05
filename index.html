@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>PARITY — a shape logic puzzle</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='10' height='10' fill='%23141414'/%3E%3Crect x='6' y='6' width='10' height='10' fill='%23141414'/%3E%3Crect x='6' y='6' width='4' height='4' fill='white'/%3E%3C/svg%3E">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { height:100%; overflow:hidden; }
+  body {
+    background:#f5f2ec; color:#141414;
+    font-family: Futura, "Century Gothic", "Avenir Next", "Trebuchet MS", sans-serif;
+    display:flex; flex-direction:column;
+    -webkit-user-select:none; user-select:none;
+  }
+  header {
+    display:flex; align-items:center; justify-content:space-between;
+    height:52px; padding:0 16px; border-bottom:1px solid #e2ded4; flex:none;
+  }
+  .brand { letter-spacing:.45em; font-weight:600; font-size:15px; }
+  .nav { display:flex; align-items:center; gap:10px; }
+  #lvl { font-size:13px; letter-spacing:.2em; min-width:64px; text-align:center; }
+  button {
+    background:none; border:1px solid #d8d3c6; color:#141414;
+    width:32px; height:32px; border-radius:50%;
+    font-size:16px; line-height:1; cursor:pointer;
+    font-family:inherit; transition:opacity .15s, background .15s;
+  }
+  button:hover:not(:disabled) { background:#ebe7dd; }
+  button:disabled { opacity:.25; cursor:default; }
+  .tools { display:flex; gap:8px; }
+  #mute.off { opacity:.3; }
+  #stage { flex:1; position:relative; }
+  canvas#cv { position:absolute; inset:0; width:100%; height:100%; touch-action:none; display:block; }
+  #toast {
+    position:absolute; left:50%; bottom:26px; transform:translateX(-50%) translateY(8px);
+    background:#141414; color:#f5f2ec; padding:8px 18px; border-radius:20px;
+    font-size:12px; letter-spacing:.25em; text-transform:uppercase;
+    opacity:0; pointer-events:none; transition:opacity .3s, transform .3s;
+    white-space:nowrap;
+  }
+  #toast.show { opacity:1; transform:translateX(-50%) translateY(0); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">PARITY</div>
+  <div class="nav">
+    <button id="prev" title="previous level">‹</button>
+    <span id="lvl">1 / 15</span>
+    <button id="next" title="next level">›</button>
+  </div>
+  <div class="tools">
+    <button id="reset" title="reset level">↺</button>
+    <button id="mute" title="sound">♪</button>
+  </div>
+</header>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="toast"></div>
+</div>
+<script>
+'use strict';
+
+/* ================= world constants =================
+   Play area is a fixed 800x600 logical space; a 170px
+   strip above it shows the target. Everything is scaled
+   to fit the window. Pieces snap to a 20px grid so an
+   exact recreation of the target is always reachable. */
+const W = 800, H = 600, TOP = 170, WORLDH = TOP + H, GRID = 20;
+const INK = '#141414', PAPER = '#f5f2ec';
+
+/* ================= shape factories =================
+   All shapes are anchored at the top-left of their
+   bounding box. XOR rendering is order-independent. */
+const sq = s      => ({ type:'poly', pts:[[0,0],[s,0],[s,s],[0,s]] });
+const rc = (w,h)  => ({ type:'poly', pts:[[0,0],[w,0],[w,h],[0,h]] });
+const tu = s      => ({ type:'poly', pts:[[s/2,0],[s,s],[0,s]] });   // triangle up
+const td = s      => ({ type:'poly', pts:[[0,0],[s,0],[s/2,s]] });   // triangle down
+const dm = s      => ({ type:'poly', pts:[[s/2,0],[s,s/2],[s/2,s],[0,s/2]] });
+const ci = r      => ({ type:'circle', r });
+
+/* ================= levels =================
+   p: [shape, targetX, targetY] — coordinates are the
+   solution arrangement (any arrangement producing the
+   same silhouette also wins). All coords on the grid. */
+const LEVELS = [
+  { name:'Bands',     p:[[sq(160),240,220],[sq(160),320,220]] },
+  { name:'Vesica',    p:[[ci(90),240,200],[ci(90),380,200]] },
+  { name:'Frame',     p:[[sq(240),280,180],[sq(120),340,240]] },
+  { name:'Cross',     p:[[rc(240,80),280,260],[rc(80,240),360,180]] },
+  { name:'Corners',   p:[[sq(200),300,200],[dm(200),300,200]] },
+  { name:'Triplet',   p:[[sq(160),200,220],[sq(160),280,220],[sq(160),360,220]] },
+  { name:'Pinwheel',  p:[[sq(160),260,180],[sq(160),340,260],[sq(160),420,180]] },
+  { name:'Ring',      p:[[ci(120),280,180],[ci(60),340,240]] },
+  { name:'Cabin',     p:[[tu(160),320,140],[sq(160),320,240]] },
+  { name:'Bullseye',  p:[[ci(120),280,180],[ci(80),320,220],[ci(40),360,260]] },
+  { name:'Window',    p:[[sq(240),280,180],[rc(240,40),280,280],[rc(40,240),380,180]] },
+  { name:'Hourglass', p:[[tu(200),300,180],[td(200),300,220]] },
+  { name:'Stairs',    p:[[sq(120),240,180],[sq(120),320,260],[sq(120),400,340]] },
+  { name:'Face',      p:[[ci(120),280,160],[sq(40),340,240],[sq(40),420,240],[rc(120,40),340,340]] },
+  { name:'Totem',     p:[[ci(100),240,200],[ci(100),360,200],[sq(120),340,240],[dm(160),320,120]] },
+];
+
+/* ================= state ================= */
+let cur = 0;
+let pieces = [];          // [{shape,x,y}] in play-area coords, array order = z order
+let drag = null;          // {p, dx, dy}
+let solveAt = 0;          // timestamp of solve animation start
+let allDone = false;
+let unlocked = Math.min(parseInt(localStorage.getItem('parity.unlocked') || '0', 10) || 0, LEVELS.length - 1);
+let muted = localStorage.getItem('parity.muted') === '1';
+
+/* ================= canvases ================= */
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const patCv = document.createElement('canvas'); patCv.width = W; patCv.height = H;   // live player pattern
+const tgtCv = document.createElement('canvas'); tgtCv.width = W; tgtCv.height = H;   // target pattern (full size, for thumbnail)
+const cmpCv = document.createElement('canvas'); cmpCv.width = 200; cmpCv.height = 150; // low-res buffer for win check
+let timg = null, tbox = null; // cached low-res target bitmap + its bbox
+
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+let cw = 0, ch = 0, vs = 1, ox = 0, oy = 0; // view scale + letterbox offsets
+
+function resize() {
+  const stage = document.getElementById('stage');
+  cw = stage.clientWidth; ch = stage.clientHeight;
+  cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr);
+  vs = Math.min(cw / W, ch / WORLDH) * 0.97;
+  ox = (cw - W * vs) / 2;
+  oy = (ch - WORLDH * vs) / 2;
+}
+window.addEventListener('resize', resize);
+
+/* ================= rendering ================= */
+function tracePath(c, p) {
+  const s = p.shape;
+  c.beginPath();
+  if (s.type === 'circle') {
+    c.arc(p.x + s.r, p.y + s.r, s.r, 0, Math.PI * 2);
+  } else {
+    const pts = s.pts;
+    c.moveTo(p.x + pts[0][0], p.y + pts[0][1]);
+    for (let i = 1; i < pts.length; i++) c.lineTo(p.x + pts[i][0], p.y + pts[i][1]);
+    c.closePath();
+  }
+}
+
+// XOR-composite a list of pieces onto a cleared context.
+// Odd coverage ends opaque (ink), even coverage cancels to transparent.
+function renderPattern(c, list, scale) {
+  c.clearRect(0, 0, c.canvas.width, c.canvas.height);
+  c.save();
+  if (scale !== 1) c.scale(scale, scale);
+  c.globalCompositeOperation = 'xor';
+  c.fillStyle = INK;
+  for (const p of list) { tracePath(c, p); c.fill(); }
+  c.restore();
+}
+
+function shapeBBox(s) {
+  if (s.type === 'circle') return { w: s.r * 2, h: s.r * 2 };
+  let mx = 0, my = 0;
+  for (const [x, y] of s.pts) { if (x > mx) mx = x; if (y > my) my = y; }
+  return { w: mx, h: my };
+}
+
+/* ================= win detection =================
+   Translation-invariant: render both patterns at 1/4
+   scale, binarize alpha, align the bounding boxes of
+   ink, and compare. Grid snapping (20 world px = 5 px
+   here) means an exact solution aligns pixel-perfect. */
+function bitmapBBox(img) {
+  const d = img.data, iw = img.width, ih = img.height;
+  let x0 = iw, y0 = ih, x1 = -1, y1 = -1;
+  for (let y = 0; y < ih; y++) for (let x = 0; x < iw; x++) {
+    if (d[(y * iw + x) * 4 + 3] > 127) {
+      if (x < x0) x0 = x; if (x > x1) x1 = x;
+      if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+  }
+  return x1 < 0 ? null : { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+function inkAt(img, x, y) {
+  if (x < 0 || y < 0 || x >= img.width || y >= img.height) return false;
+  return img.data[(y * img.width + x) * 4 + 3] > 127;
+}
+function isSolved() {
+  if (!timg || !tbox) return false;
+  const c = cmpCv.getContext('2d');
+  renderPattern(c, pieces, 0.25);
+  const img = c.getImageData(0, 0, 200, 150);
+  const b = bitmapBBox(img);
+  if (!b) return false;
+  if (Math.abs(b.w - tbox.w) > 1 || Math.abs(b.h - tbox.h) > 1) return false;
+  const w = Math.max(b.w, tbox.w), h = Math.max(b.h, tbox.h);
+  let bad = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (inkAt(img, b.x + x, b.y + y) !== inkAt(timg, tbox.x + x, tbox.y + y)) bad++;
+  }
+  return bad / (w * h) < 0.012;
+}
+
+/* ================= level setup ================= */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const snap = v => Math.round(v / GRID) * GRID;
+
+function scatter(bump) {
+  const rng = mulberry32(cur * 9301 + bump * 131 + 17);
+  const placed = [];
+  pieces = LEVELS[cur].p.map(([shape]) => ({ shape, x: 0, y: 0 }));
+  for (const p of pieces) {
+    const bb = shapeBBox(p.shape);
+    let best = null;
+    for (let t = 0; t < 60; t++) {
+      const x = snap(GRID + rng() * (W - bb.w - GRID * 2));
+      const y = snap(GRID + rng() * (H - bb.h - GRID * 2));
+      const clear = placed.every(q =>
+        x + bb.w < q.x || q.x + q.w < x || y + bb.h < q.y || q.y + q.h < y);
+      best = { x, y };
+      if (clear) break;
+    }
+    p.x = best.x; p.y = best.y;
+    placed.push({ x: p.x, y: p.y, w: bb.w, h: bb.h });
+  }
+  if (isSolved() && bump < 20) scatter(bump + 1); // never start pre-solved
+}
+
+function setLevel(i) {
+  cur = i;
+  drag = null; solveAt = 0; allDone = false;
+  const targets = LEVELS[cur].p.map(([shape, x, y]) => ({ shape, x, y }));
+  renderPattern(tgtCv.getContext('2d'), targets, 1);
+  const c = cmpCv.getContext('2d');
+  renderPattern(c, targets, 0.25);
+  timg = c.getImageData(0, 0, 200, 150);
+  tbox = bitmapBBox(timg);
+  scatter(0);
+  updateHud();
+  toast(`${cur + 1} · ${LEVELS[cur].name}`);
+}
+
+/* ================= sound ================= */
+let ac = null;
+function beep(freq, dur, gain, delay) {
+  if (muted) return;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    if (ac.state === 'suspended') ac.resume();
+    const t = ac.currentTime + (delay || 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(gain, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t); o.stop(t + dur + 0.05);
+  } catch (e) { /* no audio available */ }
+}
+
+/* ================= input ================= */
+function worldPos(e) {
+  const r = cv.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left - ox) / vs,
+    y: (e.clientY - r.top - oy) / vs - TOP,
+  };
+}
+function hit(p, wx, wy) {
+  const s = p.shape;
+  if (s.type === 'circle') {
+    const dx = wx - (p.x + s.r), dy = wy - (p.y + s.r);
+    return dx * dx + dy * dy <= s.r * s.r;
+  }
+  const pts = s.pts; let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0] + p.x, yi = pts[i][1] + p.y;
+    const xj = pts[j][0] + p.x, yj = pts[j][1] + p.y;
+    if (((yi > wy) !== (yj > wy)) && (wx < (xj - xi) * (wy - yi) / (yj - yi) + xi))
+      inside = !inside;
+  }
+  return inside;
+}
+
+cv.addEventListener('pointerdown', e => {
+  if (solveAt) return;
+  const w = worldPos(e);
+  for (let i = pieces.length - 1; i >= 0; i--) {
+    if (hit(pieces[i], w.x, w.y)) {
+      const p = pieces.splice(i, 1)[0];
+      pieces.push(p); // bring to top for subsequent picks
+      drag = { p, dx: w.x - p.x, dy: w.y - p.y };
+      cv.setPointerCapture(e.pointerId);
+      beep(520, 0.05, 0.03);
+      return;
+    }
+  }
+});
+cv.addEventListener('pointermove', e => {
+  if (!drag || solveAt) return;
+  const w = worldPos(e);
+  const bb = shapeBBox(drag.p.shape);
+  drag.p.x = Math.max(0, Math.min(W - bb.w, snap(w.x - drag.dx)));
+  drag.p.y = Math.max(0, Math.min(H - bb.h, snap(w.y - drag.dy)));
+});
+function endDrag() {
+  if (!drag) return;
+  drag = null;
+  beep(340, 0.05, 0.03);
+  if (isSolved()) {
+    solveAt = performance.now();
+    unlocked = Math.max(unlocked, Math.min(cur + 1, LEVELS.length - 1));
+    localStorage.setItem('parity.unlocked', String(unlocked));
+    updateHud();
+    beep(523, 0.12, 0.05, 0); beep(659, 0.12, 0.05, 0.09); beep(784, 0.2, 0.05, 0.18);
+  }
+}
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+
+/* ================= HUD ================= */
+const $ = id => document.getElementById(id);
+function updateHud() {
+  $('lvl').textContent = `${cur + 1} / ${LEVELS.length}`;
+  $('prev').disabled = cur === 0;
+  $('next').disabled = cur + 1 > unlocked || cur === LEVELS.length - 1;
+  $('mute').classList.toggle('off', muted);
+}
+$('prev').addEventListener('click', () => { if (cur > 0) setLevel(cur - 1); });
+$('next').addEventListener('click', () => { if (cur + 1 <= unlocked && cur < LEVELS.length - 1) setLevel(cur + 1); });
+$('reset').addEventListener('click', () => { if (!solveAt) { scatter(0); toast('reset'); } });
+$('mute').addEventListener('click', () => {
+  muted = !muted;
+  localStorage.setItem('parity.muted', muted ? '1' : '0');
+  updateHud();
+});
+
+let toastTimer = 0;
+function toast(msg, ms) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), ms || 1600);
+}
+
+/* ================= main loop ================= */
+function frame(now) {
+  // advance after the solve flash
+  if (solveAt && now - solveAt > 1500) {
+    solveAt = 0;
+    if (cur < LEVELS.length - 1) setLevel(cur + 1);
+    else if (!allDone) { allDone = true; toast('all 15 solved — parity restored', 4000); }
+  }
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = PAPER;
+  ctx.fillRect(0, 0, cw, ch);
+  ctx.translate(ox, oy);
+  ctx.scale(vs, vs);
+
+  // --- target strip ---
+  ctx.fillStyle = '#8a8578';
+  ctx.font = '13px Futura, "Century Gothic", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('T A R G E T', W / 2, 22);
+  const tw = 148, th = 111, tx = (W - tw) / 2, ty = 32;
+  ctx.strokeStyle = '#ddd8cc'; ctx.lineWidth = 1;
+  ctx.strokeRect(tx - 8, ty - 6, tw + 16, th + 12);
+  ctx.drawImage(tgtCv, tx, ty, tw, th);
+  ctx.fillStyle = '#8a8578';
+  ctx.fillText(LEVELS[cur].name.toUpperCase(), W / 2, ty + th + 24);
+
+  // --- play area ---
+  ctx.strokeStyle = '#e2ded4';
+  ctx.strokeRect(0.5, TOP + 0.5, W - 1, H - 1);
+  renderPattern(patCv.getContext('2d'), pieces, 1);
+  ctx.drawImage(patCv, 0, TOP);
+
+  if (drag) {
+    ctx.save();
+    ctx.translate(0, TOP);
+    tracePath(ctx, drag.p);
+    ctx.strokeStyle = 'rgba(20,20,20,.35)';
+    ctx.lineWidth = 1.5 / vs;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (cur === 0 && !solveAt) {
+    ctx.fillStyle = '#a09a8c';
+    ctx.font = '15px Futura, "Century Gothic", sans-serif';
+    ctx.fillText('drag the shapes — overlaps cancel to white — match the target', W / 2, TOP + H - 18);
+  }
+
+  // --- solve flash ---
+  if (solveAt) {
+    const t = Math.min(1, (now - solveAt) / 1500);
+    const a = t < 0.2 ? t / 0.2 : Math.max(0, 1 - (t - 0.2) / 0.8);
+    ctx.fillStyle = `rgba(245,242,236,${(a * 0.85).toFixed(3)})`;
+    ctx.fillRect(0, TOP, W, H);
+    ctx.fillStyle = `rgba(20,20,20,${Math.min(1, t * 3).toFixed(3)})`;
+    ctx.font = '600 34px Futura, "Century Gothic", sans-serif';
+    ctx.fillText('✓', W / 2, TOP + H / 2 + 12);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+resize();
+setLevel(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
